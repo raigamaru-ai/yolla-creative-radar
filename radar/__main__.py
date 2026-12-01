@@ -130,6 +130,7 @@ def main():
     ap.add_argument("--text", help="для notify: отправить этот текст вместо work/<дата>/telegram.md")
     ap.add_argument("--dry-run", action="store_true", help="для generate: только проверить задания и оценить стоимость")
     ap.add_argument("--client-secret", default="client_secret.json", help="для auth: OAuth-клиент (Desktop app)")
+    ap.add_argument("--no-notify", action="store_true", help="для init-week: без напоминания в Telegram (проверка)")
     ap.add_argument("--reuse-folder", action="store_true",
                     help="для auth: только обновить токен (например, добавить право чтения), папку отчётов не создавать")
     ap.add_argument("--share-with-link", action="store_true",
@@ -166,6 +167,9 @@ def main():
             raise SystemExit("init-week работает только с Google Drive")
         out = yolla.init_week(cfg, week, drive)
         (week.workdir / "init_week.json").write_text(__import__("json").dumps(out, ensure_ascii=False, indent=1))
+        if a.no_notify:
+            print("Telegram: не отправляю (--no-notify)")
+            return
         notify.send(a.text or (
             f"Yolla Creative Radar: создана папка недели {week.label}.\n\n"
             f"UA: положите лучшие креативы Yolla прошлой недели (видео и статику из закупки) "
