@@ -6,7 +6,9 @@
 """
 from __future__ import annotations
 
+import csv
 import datetime as dt
+import io
 import json
 import re
 import subprocess
@@ -18,6 +20,8 @@ from .drive import FOLDER
 
 SUBFOLDER = "03 Креативы Yolla"
 DOC = "application/vnd.google-apps.document"
+GSHEET = "application/vnd.google-apps.spreadsheet"
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm", ".avi", ".mkv"}
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".bmp"}
 NOTE_EXT = {".txt", ".md"}
@@ -47,6 +51,10 @@ def _kind(name: str, mime: str) -> str | None:
         return "video"
     if mime.startswith("image/") or ext in IMAGE_EXT:
         return "image"
+    if mime == GSHEET or mime == "text/csv" or ext == ".csv":
+        return "sheet"
+    if mime == XLSX or ext in {".xlsx", ".xls"}:
+        return "xlsx"
     if mime == DOC or mime.startswith("text/") or ext in NOTE_EXT:
         return "note"
     return None
@@ -89,11 +97,22 @@ def fetch(cfg: dict, week: Week, drive) -> list[dict]:
     frames_dir.mkdir(parents=True, exist_ok=True)
     ff = download.ffmpeg_bin()
     notes: dict[str, str] = {}
+    tables: dict[str, list[dict]] = {}
     n = 0
     for f in files:
         kind = _kind(f["name"], f["mimeType"])
         if kind is None:
             print(f"  ! пропускаю {f['path']}: не видео, не картинка и не заметка ({f['mimeType']})")
+            continue
+        if kind == "xlsx":
+            print(f"  ! {f['path']}: Excel-файл не читаю — откройте его в Google Таблицах "
+                  "(Файл → Сохранить как Google Таблицы) или выгрузите CSV")
+            continue
+        if kind == "sheet":
+            dest = ydir / (re.sub(r"[^\w.-]+", "_", Path(f["name"]).stem) + ".csv")
+            drive.download(f["id"], dest, export_mime="text/csv" if f["mimeType"] == GSHEET else None)
+            tables[f["path"]] = _read_table(dest)
+            print(f"  ✓ таблица метрик {f['path']}: {len(tables[f['path']])} строк")
             continue
         if kind == "note":
             dest = ydir / (re.sub(r"[^\w.-]+", "_", Path(f["name"]).stem) + ".txt")
@@ -133,10 +152,59 @@ def fetch(cfg: dict, week: Week, drive) -> list[dict]:
             e["notes"] = "\n".join(own)
     general = {p: t for p, t in notes.items()
                if not any(Path(p).stem.lower() == Path(e["file"]).stem.lower() for e in entries)}
+    matched = _attach_metrics(entries, tables, general)
     _save(week, entries, general)
     print(f"✓ креативы Yolla: {len(entries)} (видео {sum(e['format'] == 'video' for e in entries)}, "
-          f"статика {sum(e['format'] == 'image' for e in entries)}), заметок: {len(notes)}")
+          f"статика {sum(e['format'] == 'image' for e in entries)}), заметок: {len(notes)}, "
+          + (f"таблиц метрик: {len(tables)}, креативов с метриками: {matched}" if tables else "таблицы метрик нет"))
     return entries
+
+
+def _key(s: str) -> str:
+    """Имя файла для сравнения: без пути, расширения, регистра и знаков — «Video (1).MP4» == «video_1»."""
+    s = str(s).strip().replace("\\", "/").rsplit("/", 1)[-1]
+    stem = s.rsplit(".", 1)[0] if re.search(r"\.[A-Za-z0-9]{2,4}$", s) else s
+    return re.sub(r"[\W_]+", "", stem.lower())
+
+
+def _read_table(path: Path) -> list[dict]:
+    """CSV → строки-словари. Пропускает пустые строки и строки до заголовка (первая строка с ≥2 непустыми ячейками)."""
+    raw = path.read_text(encoding="utf-8-sig", errors="replace")
+    rows = [r for r in csv.reader(io.StringIO(raw)) if any(c.strip() for c in r)]
+    start = next((i for i, r in enumerate(rows) if sum(bool(c.strip()) for c in r) >= 2), None)
+    if start is None:
+        return []
+    head = [c.strip() or f"col{i + 1}" for i, c in enumerate(rows[start])]
+    return [{h: v.strip() for h, v in zip(head, r) if v.strip()} for r in rows[start + 1:]]
+
+
+def _attach_metrics(entries: list[dict], tables: dict[str, list[dict]], general: dict[str, str]) -> int:
+    """Строку таблицы привязываем к креативу, если в любой её ячейке имя его файла. Остальное — в общие заметки."""
+    if not tables:
+        return 0
+    by_key = {}
+    for e in entries:
+        by_key.setdefault(_key(e["file"]), e)
+    matched = set()
+    for tpath, rows in tables.items():
+        rest = []
+        for row in rows:
+            e = next((by_key[_key(v)] for v in row.values() if _key(v) in by_key), None)
+            if e is None:
+                rest.append(row)
+                continue
+            line = "; ".join(f"{k}: {v}" for k, v in row.items())
+            e["metrics"] = (e.get("metrics", "") + "\n" + line).strip() if e.get("metrics") else line
+            e["metrics_source"] = tpath
+            matched.add(e["id"])
+        if rest:  # строки без пары: креативы не из папки, итоги, сравнения
+            general[f"{tpath} (строки без файла в папке)"] = "\n".join(
+                "; ".join(f"{k}: {v}" for k, v in r.items()) for r in rest)[:6000]
+    unmatched = [e["file"] for e in entries if e["id"] not in matched]
+    if unmatched:
+        print(f"  ⚠ нет строки в таблице метрик для: {', '.join(unmatched)} "
+              "(в таблице нужна колонка с именем файла как в папке)")
+    return len(matched)
 
 
 def _save(week: Week, entries: list[dict], notes: dict[str, str] | None = None) -> None:
