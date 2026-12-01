@@ -55,6 +55,9 @@ def build_html(week: Week) -> str:
     if mf.exists():
         for c in json.loads(mf.read_text())["creatives"]:
             links.update(c.get("frame_links") or {})
+        for y in json.loads(mf.read_text()).get("yolla_creatives") or []:
+            if y.get("drive_url"):
+                links.update({f: y["drive_url"] for f in y.get("frames", [])})
     html = _embed_images(html, week, links)
     return f"<html><head><meta charset='utf-8'><style>{CSS}</style></head><body>{html}</body></html>"
 

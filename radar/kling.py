@@ -215,7 +215,7 @@ def run(cfg_all: dict, week: Week, drive=None, dry_run: bool = False) -> list[di
         mf = week.workdir / "manifest.json"
         week_folder = (json.loads(mf.read_text()).get("drive_week_folder_id") if mf.exists() else None) \
             or drive.folder(week.label, cfg_all["google_drive"]["root_folder_id"])
-        folder = drive.folder("03 Сгенерировано в Kling", week_folder)
+        folder = drive.folder("04 Сгенерировано в Kling", week_folder)
     for j in jobs:
         if not j.get("local"):
             continue

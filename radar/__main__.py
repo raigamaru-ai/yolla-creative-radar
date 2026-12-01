@@ -1,5 +1,6 @@
 """CLI.
 
+python -m radar init-week [--date 2026-12-04]                                          # четверг: папка недели + «03 Креативы Yolla»
 python -m radar prep     [--date 2026-11-27] [--no-drive] [--fixtures tests/fixtures]   # модули 1–2
 python -m radar restore  --date 2026-11-27                                             # пересборка недели из Drive без Apify
 python -m radar generate [--date ...] [--no-drive] [--dry-run]                         # модуль 5: видео и статика в Kling
@@ -8,7 +9,7 @@ python -m radar notify   [--date ...] [--text "..."]                            
 python -m radar telegram-chats                                                         # узнать ID чатов для TELEGRAM_CHAT_IDS
 python -m radar doctor                                                                 # проверка ключей и доступа
 python -m radar probe    [--competitor Talk360] [--days 90]                            # разведка: страницы FB и аккаунты TikTok конкурентов
-python -m radar auth     [--client-secret client_secret.json] [--share-with-link]       # один раз: вход в личный Google Drive
+python -m radar auth     [--client-secret client_secret.json] [--share-with-link] [--reuse-folder]  # вход в личный Google Drive
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ import argparse
 import os
 from pathlib import Path
 
-from . import collect, download, kling, notify, publish, restore
+from . import collect, download, kling, notify, publish, restore, yolla
 from .config import load_config, make_week
 
 
@@ -77,6 +78,9 @@ def doctor(cfg: dict, week) -> bool:
         try:
             info = Drive().info(folder)
             mark(True, f"Папка отчётов: {info['name']} — {info['webViewLink']}")
+            if not Drive().can_read_manual_uploads():
+                print("⚠ Google-токен без права чтения Drive: креативы Yolla, положенные в «03 Креативы Yolla» "
+                      "вручную, не будут видны — нужна переавторизация (README → «Креативы Yolla»)")
             if mode == "service_account":
                 mark(bool(info.get("driveId")), "папка лежит в Shared Drive (сервисный аккаунт не может писать в «Мой диск»)")
         except Exception as e:
@@ -85,7 +89,7 @@ def doctor(cfg: dict, week) -> bool:
     return ok
 
 
-def auth(client_secret: str, share_with_link: bool):
+def auth(client_secret: str, share_with_link: bool, reuse_folder: bool = False):
     """Один раз на своём компьютере: вход в Google, токен в файл, папка отчётов в «Моём диске»."""
     import re
     from google_auth_oauthlib.flow import InstalledAppFlow
@@ -98,6 +102,10 @@ def auth(client_secret: str, share_with_link: bool):
     token_file.write_text(creds.to_json())
     token_file.chmod(0o600)
 
+    print(f"✓ Токен сохранён в {token_file.name}: его содержимое вставьте в GOOGLE_OAUTH_TOKEN_JSON облачного окружения.")
+    if reuse_folder:
+        print("✓ Папка отчётов не меняется (--reuse-folder).")
+        return
     drive = Drive(creds)
     folder_id = drive.svc.files().create(body={"name": "Yolla Creative Radar", "mimeType": FOLDER},
                                          fields="id").execute()["id"]
@@ -106,14 +114,14 @@ def auth(client_secret: str, share_with_link: bool):
     cfg_path = ROOT / "config.yaml"
     text = cfg_path.read_text(encoding="utf-8")
     cfg_path.write_text(re.sub(r'root_folder_id: "[^"]*"', f'root_folder_id: "{folder_id}"', text), encoding="utf-8")
-    print(f"✓ Токен сохранён в {token_file.name}: его содержимое вставьте в GOOGLE_OAUTH_TOKEN_JSON облачного окружения.")
     print(f"✓ Папка отчётов создана: {drive.link(folder_id)}")
     print("✓ config.yaml обновлён (root_folder_id).")
 
 
 def main():
     ap = argparse.ArgumentParser(prog="radar")
-    ap.add_argument("command", choices=["prep", "restore", "generate", "publish", "notify", "telegram-chats", "doctor", "auth", "probe"])
+    ap.add_argument("command", choices=["init-week", "prep", "restore", "generate", "publish", "notify", "telegram-chats", "doctor", "auth",
+                             "probe"])
     ap.add_argument("--date", help="день запуска YYYY-MM-DD (по умолчанию сегодня); окно = 7 дней до него")
     ap.add_argument("--no-drive", action="store_true", help="ничего не загружать в Google Drive")
     ap.add_argument("--fixtures", type=Path, help="читать выдачу Apify из папки вместо запуска акторов")
@@ -122,15 +130,19 @@ def main():
     ap.add_argument("--text", help="для notify: отправить этот текст вместо work/<дата>/telegram.md")
     ap.add_argument("--dry-run", action="store_true", help="для generate: только проверить задания и оценить стоимость")
     ap.add_argument("--client-secret", default="client_secret.json", help="для auth: OAuth-клиент (Desktop app)")
+    ap.add_argument("--reuse-folder", action="store_true",
+                    help="для auth: только обновить токен (например, добавить право чтения), папку отчётов не создавать")
     ap.add_argument("--share-with-link", action="store_true",
                     help="для auth: открыть папку отчётов всем, у кого есть ссылка (просмотр)")
     a = ap.parse_args()
 
     cfg = load_config()
+    if a.command == "init-week" and not a.date:
+        a.date = yolla.next_run_date().isoformat()  # в четверг — завтрашняя пятница
     week = make_week(cfg, a.date)
     week.workdir.mkdir(parents=True, exist_ok=True)
     drive = None
-    if not a.no_drive and a.command in ("prep", "restore", "publish", "generate") and not a.dry_run:
+    if not a.no_drive and a.command in ("init-week", "prep", "restore", "publish", "generate") and not a.dry_run:
         from .drive import Drive
         drive = Drive()
 
@@ -146,9 +158,21 @@ def main():
         notify.run(week, a.text)
         return
     if a.command == "auth":
-        auth(a.client_secret, a.share_with_link)
+        auth(a.client_secret, a.share_with_link, a.reuse_folder)
         return
 
+    if a.command == "init-week":
+        if not drive:
+            raise SystemExit("init-week работает только с Google Drive")
+        out = yolla.init_week(cfg, week, drive)
+        (week.workdir / "init_week.json").write_text(__import__("json").dumps(out, ensure_ascii=False, indent=1))
+        notify.send(a.text or (
+            f"Yolla Creative Radar: создана папка недели {week.label}.\n\n"
+            f"UA: положите лучшие креативы Yolla прошлой недели (видео и статику из закупки) "
+            f"в «{yolla.SUBFOLDER}» до пятницы {week.run_date:%d.%m} 10:00 МСК:\n{out['yolla_folder']}\n\n"
+            "Можно добавить заметку .txt с метриками (CTR, CPI, гео, что тестировали): общую или "
+            "с тем же именем, что у файла креатива. Пустая папка — радар разберёт только конкурентов."))
+        return
     if a.command == "prep":
         print(f"=== Модуль 1: сбор креативов, окно {week.start} … {week.end}")
         rows = collect.score_and_filter(collect.fetch(cfg, week, a.fixtures), cfg, week)
@@ -157,11 +181,14 @@ def main():
         print("=== Модуль 2: скачивание и загрузка в Drive")
         rows = download.run(rows, cfg, week, drive)
         collect.write_table(rows, week)  # с ссылками на Drive
+        print("=== Креативы Yolla прошлой недели")
+        yolla.fetch(cfg, week, drive)
         print(f"Рабочая папка: {week.workdir}")
     elif a.command == "restore":
         if not drive:
             raise SystemExit("restore работает только с Google Drive (без --no-drive)")
         restore.run(cfg, week, drive)
+        yolla.fetch(cfg, week, drive)
     elif a.command == "generate":
         if not cfg.get("kling", {}).get("enabled"):
             raise SystemExit("Генерация выключена: config.yaml → kling.enabled")

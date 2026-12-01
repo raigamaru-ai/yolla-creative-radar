@@ -1,8 +1,9 @@
 """Google Drive: два режима авторизации.
 
 1. GOOGLE_OAUTH_TOKEN_JSON — от имени обычного пользователя (личный «Мой диск»).
-   Токен получают один раз командой `python -m radar auth`. Используется scope drive.file:
-   приложение видит только файлы и папки, которые создало само, а не весь диск.
+   Токен получают командой `python -m radar auth`. Scopes: drive.file (создавать и менять только свои файлы)
+   и drive.readonly (читать файлы, которые UA-менеджер вручную кладёт в «03 Креативы Yolla»).
+   Старый токен только с drive.file продолжает работать, но ручные загрузки не видит.
 2. GOOGLE_SERVICE_ACCOUNT_JSON — сервисный аккаунт, работает только с Shared Drive.
 Значение переменной — сам JSON или base64 от него.
 """
@@ -14,7 +15,9 @@ import mimetypes
 import os
 from pathlib import Path
 
-OAUTH_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
+OAUTH_SCOPES = ["https://www.googleapis.com/auth/drive.file",
+                "https://www.googleapis.com/auth/drive.readonly"]
+READ_SCOPES = {"https://www.googleapis.com/auth/drive.readonly", "https://www.googleapis.com/auth/drive"}
 SA_SCOPES = ["https://www.googleapis.com/auth/drive"]
 FOLDER = "application/vnd.google-apps.folder"
 
@@ -44,14 +47,22 @@ class Drive:
             mode = auth_mode()
             if mode == "oauth":
                 from google.oauth2.credentials import Credentials
-                creds = Credentials.from_authorized_user_info(_env_json("GOOGLE_OAUTH_TOKEN_JSON"), OAUTH_SCOPES)
+                info = _env_json("GOOGLE_OAUTH_TOKEN_JSON")
+                # scopes берём из самого токена: запрос лишних при обновлении даёт invalid_scope
+                creds = Credentials.from_authorized_user_info(info, info.get("scopes") or OAUTH_SCOPES[:1])
             elif mode == "service_account":
                 from google.oauth2 import service_account
                 creds = service_account.Credentials.from_service_account_info(
                     _env_json("GOOGLE_SERVICE_ACCOUNT_JSON"), scopes=SA_SCOPES)
             else:
                 raise SystemExit("Не задан ни GOOGLE_OAUTH_TOKEN_JSON, ни GOOGLE_SERVICE_ACCOUNT_JSON")
+        self.creds = creds
         self.svc = build("drive", "v3", credentials=creds, cache_discovery=False)
+
+    def can_read_manual_uploads(self) -> bool:
+        """Видит ли радар файлы, загруженные в его папки людьми (а не им самим)."""
+        scopes = set(getattr(self.creds, "scopes", None) or getattr(self.creds, "_scopes", None) or [])
+        return bool(scopes & READ_SCOPES) or not hasattr(self.creds, "refresh_token")  # сервисный аккаунт видит всё
 
     def _find(self, name: str, parent: str, mime: str | None = None) -> str | None:
         q = f"name = '{name.replace(chr(39), chr(92) + chr(39))}' and '{parent}' in parents and trashed = false"
@@ -101,7 +112,7 @@ class Drive:
         while True:
             res = self.svc.files().list(
                 q=f"'{parent}' in parents and trashed = false", pageToken=token, pageSize=1000,
-                fields="nextPageToken, files(id, name, mimeType, webViewLink)",
+                fields="nextPageToken, files(id, name, mimeType, webViewLink, size)",
                 supportsAllDrives=True, includeItemsFromAllDrives=True, corpora="allDrives").execute()
             out += res.get("files", [])
             token = res.get("nextPageToken")
